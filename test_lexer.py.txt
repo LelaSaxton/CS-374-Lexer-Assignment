@@ -1,0 +1,110 @@
+import unittest
+from lexer import Lexer, LexError, LexErrorList, tokenize
+
+
+def types(source: str, **kwargs) -> list:
+    """Return token types for source, excluding EOF."""
+    lx = Lexer(source, **kwargs)
+    out = []
+
+    while lx.peek().type != "EOF":
+        out.append(lx.advance().type)
+
+    return out
+
+
+class TestTokenTypes(unittest.TestCase):
+
+    def test_int(self):
+        self.assertEqual(types("42"), ["INT"])
+
+    def test_float(self):
+        self.assertEqual(types("3.14"), ["FLOAT"])
+
+    def test_identifier(self):
+        self.assertEqual(types("total"), ["IDENT"])
+
+    def test_keyword(self):
+        self.assertEqual(types("let print"), ["LET", "PRINT"])
+
+    def test_operators(self):
+        self.assertEqual(
+            types("+ - * / == <= >"),
+            ["PLUS", "MINUS", "STAR", "SLASH", "EQEQ", "LE", "GT"]
+        )
+
+    def test_punctuation(self):
+        self.assertEqual(
+            types("( ) { } ; ,"),
+            ["LPAREN", "RPAREN", "LBRACE", "RBRACE",
+             "SEMICOLON", "COMMA"]
+        )
+
+    def test_string(self):
+        self.assertEqual(types('"hello"'), ["STRING"])
+
+    def test_maximal_munch(self):
+        self.assertEqual(
+            types("== = <= < >= >"),
+            ["EQEQ", "EQ", "LE", "LT", "GE", "GT"]
+        )
+
+    def test_keyword_vs_identifier(self):
+        self.assertEqual(
+            types("let letter print printer"),
+            ["LET", "IDENT", "PRINT", "IDENT"]
+        )
+    def test_string_escapes(self):
+        lx = Lexer('"hello\\nworld"')
+        token = lx.advance()
+        self.assertEqual(token.decoded, "hello\nworld")
+
+    def test_string_tab_escape(self):
+        lx = Lexer('"hello\\tworld"')
+        token = lx.advance()
+        self.assertEqual(token.decoded, "hello\tworld")
+
+    def test_string_backslash_escape(self):
+        lx = Lexer('"c:\\\\new"')
+        token = lx.advance()
+        self.assertEqual(token.decoded, "c:\\new")
+
+class TestLexerErrors(unittest.TestCase):
+
+    def test_unexpected_character(self):
+        with self.assertRaises(LexError):
+            list(tokenize("let x = @;"))
+
+    def test_unterminated_string(self):
+        with self.assertRaises(LexError):
+            list(tokenize('let x = "hello'))
+
+    def test_collect_all(self):
+        with self.assertRaises(LexErrorList) as context:
+            list(tokenize("let x = @; print ~;", error_mode="collect_all"))
+
+        self.assertEqual(len(context.exception.errors), 2)
+
+    def test_error_position(self):
+        with self.assertRaises(LexError) as context:
+            list(tokenize("let x = @;"))
+
+        self.assertEqual(context.exception.line, 1)
+        self.assertEqual(context.exception.col, 9)
+
+class TestLexerConfig(unittest.TestCase):
+
+    def test_default_config(self):
+        lx = Lexer("let x = 42;", config_path="token_spec.json")
+        self.assertEqual(lx.advance().type, "LET")
+
+    def test_alternate_config(self):
+        lx = Lexer("let x := 42;", config_path="token_spec_alt.json")
+        self.assertEqual(
+            [lx.advance().type for _ in range(4)],
+            ["LET", "IDENT", "EQ", "INT"]
+        )
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+

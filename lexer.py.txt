@@ -1,0 +1,222 @@
+import re
+import json
+from dataclasses import dataclass
+from typing import Iterator
+
+class LexError(Exception):
+    def __init__(self, message: str, line: int = 0, col: int = 0, text: str = ""):
+        self.message = message
+        self.line = line
+        self.col = col
+        self.text = text
+        super().__init__(f"LexError at line {line}, col {col}: {message}")
+
+class LexErrorList(Exception):
+    def __init__(self, errors: list):
+        self.errors = errors
+        super().__init__(f"{len(errors)} lexical errors")
+
+@dataclass
+class Token:
+    type: str
+    value: str
+    line: int
+    col: int
+    decoded: str | None = None
+
+
+TOKEN_SPEC = [
+    # Skipped tokens
+    ("COMMENT",    r"#[^\n]*"),
+    ("WHITESPACE", r"[ \t\n]+"),
+
+    # Literals
+    ("STRING",     r'"(?:[^"\\\n]|\\.)*"'),
+    ("FLOAT",      r"[0-9]+\.[0-9]+"),
+    ("INT",        r"[0-9]+"),
+
+    # Keywords
+    ("IF",         r"if(?!\w)"),
+    ("ELSE",       r"else(?!\w)"),
+    ("WHILE",      r"while(?!\w)"),
+    ("LET",        r"let(?!\w)"),
+    ("PRINT",      r"print(?!\w)"),
+    ("TRUE",       r"true(?!\w)"),
+    ("FALSE",      r"false(?!\w)"),
+    ("AND",        r"and(?!\w)"),
+    ("OR",         r"or(?!\w)"),
+    ("NOT",        r"not(?!\w)"),
+    ("FUN",        r"fun(?!\w)"),
+
+    # Identifiers
+    ("IDENT",      r"[a-zA-Z_][a-zA-Z0-9_]*"),
+
+    # Two-character operators
+    ("LE",         r"<="),
+    ("GE",         r">="),
+    ("EQEQ",       r"=="),
+    ("NEQ",        r"!="),
+    ("ARROW",      r"->"),
+
+    # One-character operators and punctuation
+    ("LT",         r"<"),
+    ("PLUS",       r"\+"),
+    ("GT",         r">"),
+    ("EQ",         r"="),
+    ("BANG",       r"!"),
+    ("MINUS",      r"-"),
+    ("STAR",       r"\*"),
+    ("SLASH",      r"/"),
+    ("LPAREN",     r"\("),
+    ("RPAREN",     r"\)"),
+    ("LBRACE",     r"\{"),
+    ("RBRACE",     r"\}"),
+    ("SEMICOLON",  r";"),
+    ("COLON",      r":"),
+    ("COMMA",      r","),
+]
+
+COMPILED_SPEC = [
+    (name, re.compile(pattern))
+    for name, pattern in TOKEN_SPEC
+]
+
+def load_spec(path: str) -> list:
+    """Load and compile token rules from a JSON file."""
+    with open(path, "r") as file:
+        data = json.load(file)
+
+    compiled = []
+
+    for name, pattern in data["tokens"]:
+        try:
+            compiled.append((name, re.compile(pattern)))
+        except re.error as e:
+            raise LexError(
+                f"Invalid pattern for {name}: {pattern} ({e})",
+                0,
+                0
+            )
+
+    return compiled
+
+def advance_position(text, line, col):
+    lines = text.split("\n")
+
+    if len(lines) == 1:
+        col += len(text)
+    else:
+        line += len(lines) - 1
+        col = len(lines[-1]) + 1
+
+    return line, col
+
+def match_rule(spec, source: str, pos: int):
+    """Return (name, match) for the first rule that matches at pos, or None."""
+    for name, pattern in spec:
+        match = pattern.match(source, pos)
+        if match:
+            return name, match
+    return None
+
+def decode(body: str) -> str:
+    """Decode escape sequences in a string body."""
+    escapes = {
+        '"': '"',
+        '\\': '\\',
+        'n': '\n',
+        't': '\t',
+    }
+
+    result = []
+    i = 0
+
+    while i < len(body):
+        if body[i] == '\\':
+            i += 1
+            result.append(escapes[body[i]])
+        else:
+            result.append(body[i])
+
+        i += 1
+
+    return ''.join(result)
+
+def tokenize(source: str, spec=COMPILED_SPEC, error_mode="fail_fast") -> Iterator[Token]:
+    """Yield tokens from source, skipping whitespace and comments."""
+    pos, line, col = 0, 1, 1
+    errors = []
+
+    while pos < len(source):
+        found = match_rule(spec, source, pos)
+
+        if found is None:
+            if source[pos] == '"':
+                error = LexError("Unterminated string", line, col, source[pos:])
+            else:
+                error = LexError(
+                    f"unexpected character {source[pos]!r}",
+                    line,
+                    col,
+                    source[pos]
+                )
+
+            if error_mode == "fail_fast":
+                raise error
+            elif error_mode == "collect_all":
+                errors.append(error)
+                line, col = advance_position(source[pos], line, col)
+                pos += 1
+                continue
+            else:
+                raise ValueError(f"Unknown error mode: {error_mode}")
+
+        name, match = found
+        text = match.group()
+
+        if name not in ("WHITESPACE", "COMMENT"):
+            decoded = decode(text[1:-1]) if name == "STRING" else None
+            yield Token(name, text, line, col, decoded)
+
+        pos = match.end()
+        line, col = advance_position(text, line, col)
+
+    if errors:
+        raise LexErrorList(errors)
+
+    yield Token("EOF", "", line, col)
+
+class Lexer:
+    def __init__(self, source: str, config_path: str = None, error_mode="fail_fast"):
+        spec = load_spec(config_path) if config_path else COMPILED_SPEC
+        self._tokens = tokenize(source, spec, error_mode)
+        self._buffer = None
+
+    def _fill(self) -> None:
+        if self._buffer is None:
+            self._buffer = next(self._tokens)
+
+    def peek(self) -> Token:
+    	self._fill()
+    	return self._buffer
+
+    def advance(self) -> Token:
+        self._fill()
+        token = self._buffer
+
+        if token.type != "EOF":
+            self._buffer = None
+
+        return token
+
+    def expect(self, token_type: str) -> Token:
+        token = self.peek()
+
+        if token.type != token_type:
+            raise LexError(
+                f"Expected {token_type}, got {token.type}",
+                token.line,
+                token.col
+            )
+
+        return self.advance()
